@@ -152,9 +152,9 @@
 		## arg check
         any(nargout .== [1,3,9,12]) || error("kwarg 'nargout' must be either 1, 3, 9, or 12.")
 
-		if(depth<W*0.5*sind(dip))
-			@warn("Depth too shallow! ")
-		end
+		# if(depth<W*0.5*sind(dip))
+		# 	@warn("Depth too shallow! ")
+		# end
 
 		strike = strike*pi/180  # converting STRIKE in radian
 		dip = dip*pi/180        # converting DIP in radian ('delta' in Okada's equations)
