@@ -60,6 +60,49 @@
         @test kajiurafilterGeo(lon, lat, dz, H) ≈ kajiurafilter(m .* lon, m .* lat, dz, H) rtol=1e-4
     end
 
+    @testset "Merging sources into blocks (resolution keyword)" begin
+        # each coarser level keeps the area-weighted integral of dz
+        xs = collect(0.0:100.0:1000.0); ys = collect(0.0:70.0:700.0)
+        ax = TsunamiTools._cellwidths(xs); ay = TsunamiTools._cellwidths(ys)
+        D = [sin(xi/300) + cos(yj/200) for xi in xs, yj in ys]
+        lev = TsunamiTools._SourceLevel(xs, ys, ax, ay, D)
+        integral(l) = sum(l.ax .* l.ay' .* l.D)
+        lev1 = TsunamiTools._coarsen(lev)
+        lev2 = TsunamiTools._coarsen(lev1)
+        @test size(lev1.D) == (6, 6) && size(lev2.D) == (3, 3)
+        @test integral(lev1) ≈ integral(lev)
+        @test integral(lev2) ≈ integral(lev)
+        @test sum(lev2.ax) ≈ sum(ax) && sum(lev2.ay) ≈ sum(ay)
+
+        # grid coarser than H/resolution: nothing is merged, result is exact
+        x = 0.0:250.0:10e3
+        y = 0.0:250.0:8e3
+        dz = [exp(-((xi-5e3)^2 + (yj-4e3)^2)/(2*(1e3)^2)) for xi in x, yj in y]
+        H = fill(h, size(dz))
+        @test kajiurafilter(x, y, dz, H) == kajiurafilter(x, y, dz, H; resolution=Inf)
+
+        # fine grid (16 nodes per depth): blocks are used, result stays close to exact
+        x = 0.0:62.5:6e3
+        y = 0.0:62.5:5e3
+        dz = [exp(-((xi-3e3)^2 + (yj-2.5e3)^2)/(2*(400.0)^2)) * (1 + 0.5*sin(xi/150)) for xi in x, yj in y]
+        H = [800.0 + 0.1*xi for xi in x, yj in y]
+        exact = kajiurafilter(x, y, dz, H; rmax=3, resolution=Inf)
+        merged = kajiurafilter(x, y, dz, H; rmax=3)
+        @test merged != exact
+        @test maximum(abs, merged .- exact) < 1e-3 * maximum(abs, dz)
+        @test maximum(abs, kajiurafilter(x, y, dz, H; rmax=3, resolution=4) .- exact) < 3e-3 * maximum(abs, dz)
+
+        lon = 0.0:0.0005:0.05
+        lat = 0.0:0.0005:0.04
+        dzg = [exp(-((lo-0.025)^2 + (la-0.02)^2)/(2*0.004^2)) for lo in lon, la in lat]
+        Hg = fill(2000.0, size(dzg))      # ~55 m spacing: 36 nodes per depth
+        exactg = kajiurafilterGeo(lon, lat, dzg, Hg; rmax=3, resolution=Inf)
+        mergedg = kajiurafilterGeo(lon, lat, dzg, Hg; rmax=3)
+        @test mergedg != exactg
+        @test maximum(abs, mergedg .- exactg) < 1e-3
+        @test_throws ArgumentError kajiurafilter(x, y, dz, H; resolution=0)
+    end
+
     @testset "Input checks" begin
         x = 0.0:100.0:1000.0
         y = 0.0:100.0:500.0

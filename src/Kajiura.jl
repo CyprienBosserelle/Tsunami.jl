@@ -29,42 +29,62 @@ are accurate to near machine precision for `r ≲ 8`. Beyond that, `G` is below
 """
 function kajiuraG(r::Real; nterms::Integer=60, naverage::Integer=10)
     nterms > naverage >= 0 || throw(ArgumentError("need nterms > naverage >= 0"))
+    # `naverage` rounds of averaging neighbouring partial sums S_n is the same as a
+    # binomial-weighted mean of the last naverage+1 partial sums, so only those are needed.
     r2 = float(r)^2
-    S = Vector{Float64}(undef, nterms)
+    first = nterms - naverage - 1          # 0-based index of the first partial sum used
     s = 0.0
+    acc = 0.0
+    wt = 1.0                               # binomial(naverage, t), updated incrementally
     for n in 0:nterms-1
         a = 2n + 1
-        s += (iseven(n) ? a : -a) / (a^2 + r2)^1.5
-        S[n+1] = s
-    end
-    for m in 1:naverage
-        for i in 1:nterms-m
-            S[i] = 0.5 * (S[i] + S[i+1])
+        q = a * a + r2
+        s += (iseven(n) ? a : -a) / (q * sqrt(q))
+        if n >= first
+            t = n - first
+            acc += wt * s
+            wt = wt * (naverage - t) / (t + 1)
         end
     end
-    return S[nterms-naverage] / pi
+    return acc / 2.0^naverage / pi
 end
 
 # Lookup table of kajiuraG on [0, rmax] with linear interpolation (the series is
 # too expensive to evaluate for every pair of grid points).
+# Lookup table of kajiuraG as a function of s = r^2 on [0, rmax^2], with linear
+# interpolation. Tabulating in r^2 avoids a sqrt per neighbour, and G is smooth
+# in r^2 (it is an even function of r).
 struct KajiuraTable
-    dr::Float64
+    invds::Float64
+    smax::Float64
     g::Vector{Float64}
 end
-KajiuraTable(rmax::Real; dr::Real=0.01) = KajiuraTable(dr, [kajiuraG(r) for r in 0:dr:rmax+2dr])
+function KajiuraTable(rmax::Real; ds::Real=1e-3)
+    smax = float(rmax)^2
+    n = ceil(Int, smax / ds)
+    g = [kajiuraG(sqrt(i * ds)) for i in 0:n+1]
+    return KajiuraTable(1 / ds, smax, g)
+end
 
-@inline function (t::KajiuraTable)(r::Real)
-    u = r / t.dr
-    i = floor(Int, u)
+# Tables depend only on rmax, so keep the ones already built
+const _kajiuratables = Dict{Float64,KajiuraTable}()
+const _kajiuralock = ReentrantLock()
+_kajiuratable(rmax::Float64) = lock(() -> get!(() -> KajiuraTable(rmax), _kajiuratables, rmax), _kajiuralock)
+
+# G(r) for s = r^2, zero beyond rmax. Branch-free so the caller's loop can vectorise.
+@inline function (t::KajiuraTable)(s::Float64)
+    u = min(s, t.smax) * t.invds
+    i = unsafe_trunc(Int, u)
     f = u - i
-    @inbounds return (1 - f) * t.g[i+1] + f * t.g[i+2]
+    @inbounds g = (1 - f) * t.g[i+1] + f * t.g[i+2]
+    return ifelse(s <= t.smax, g, 0.0)
 end
 
 # Width associated with each node of a (possibly non-uniform) monotonic grid
 function _cellwidths(x::AbstractVector)
     n = length(x)
     n == 1 && return [1.0]
-    w = similar(x, Float64)
+    w = Vector{Float64}(undef, n)
     w[1] = abs(x[2] - x[1])
     w[n] = abs(x[n] - x[n-1])
     for i in 2:n-1
@@ -73,40 +93,113 @@ function _cellwidths(x::AbstractVector)
     return w
 end
 
-function _checkfilterinput(x, y, dz, H, rmax)
+function _checkfilterinput(x, y, dz, H, rmax, resolution)
     size(dz) == (length(x), length(y)) || throw(DimensionMismatch("size(dz) = $(size(dz)) must be (length(x), length(y)) = $((length(x), length(y)))"))
     size(H) == size(dz) || throw(DimensionMismatch("size(H) = $(size(H)) must match size(dz) = $(size(dz))"))
     rmax > 0 || throw(ArgumentError("rmax must be positive"))
+    resolution > 0 || throw(ArgumentError("resolution must be positive"))
     (length(x) > 1 && length(y) > 1) || throw(ArgumentError("x and y need at least two points"))
     (issorted(x) || issorted(x, rev=true)) && (issorted(y) || issorted(y, rev=true)) || throw(ArgumentError("x and y must be monotonic"))
 end
 
-# Generic kernel: `offset(i,j,k,l)` returns the (east, north) distance in metres
-# from target node (i,j) to source node (k,l); `area[k,l]` is the relative cell
-# area; `di`, `dj` are the minimum node spacings in metres used to size the search window.
-function _kajiura(dz, H, offset, area, di, dj, rmax, Hmin)
+# A tensor-product grid of sources. Level 0 is the input grid; level L+1 merges
+# 2x2 blocks of level L into one node at the area-weighted centroid, carrying
+# the area-weighted mean deformation. Because node areas are separable
+# (ax[k]*ay[l]), every level is again a tensor grid.
+struct _SourceLevel
+    xs::Vector{Float64}   # east coordinate (projected: m, geographic: degrees)
+    ys::Vector{Float64}   # north coordinate [m]
+    ax::Vector{Float64}   # relative node width  (E-W)
+    ay::Vector{Float64}   # relative node height (N-S), includes cos(lat) on geographic grids
+    D::Matrix{Float64}    # deformation (area-weighted mean over the block)
+    dxs::Float64          # smallest spacing of xs
+    dys::Float64          # smallest spacing of ys [m]
+end
+
+function _SourceLevel(xs, ys, ax, ay, D)
+    _SourceLevel(xs, ys, ax, ay, D, minimum(abs, diff(xs)), minimum(abs, diff(ys)))
+end
+
+function _coarsen(v::Vector{Float64}, w::Vector{Float64})
+    n = cld(length(v), 2)
+    vc = Vector{Float64}(undef, n)
+    wc = Vector{Float64}(undef, n)
+    for K in 1:n
+        k1 = 2K - 1
+        k2 = min(2K, length(v))
+        ws = k2 == k1 ? w[k1] : w[k1] + w[k2]
+        vc[K] = k2 == k1 ? v[k1] : (w[k1] * v[k1] + w[k2] * v[k2]) / ws
+        wc[K] = ws
+    end
+    return vc, wc
+end
+
+function _coarsen(lev::_SourceLevel)
+    xs, ax = _coarsen(lev.xs, lev.ax)
+    ys, ay = _coarsen(lev.ys, lev.ay)
+    nx, ny = size(lev.D)
+    D = zeros(length(xs), length(ys))
+    for l in 1:ny, k in 1:nx
+        D[cld(k, 2), cld(l, 2)] += lev.ax[k] * lev.ay[l] * lev.D[k, l]
+    end
+    D ./= ax .* ay'
+    return _SourceLevel(xs, ys, ax, ay, D)
+end
+
+# Core of the filter, shared by the projected and geographic versions.
+#   escale(yt, ys): metres per unit of xs between north coordinates yt and ys [m]
+#   dmax: largest node spacing of the input grid [m], used to pick the source level
+#   resolution: sources are merged into blocks at most H/resolution wide
+function _kajiura(dz, H, lev0::_SourceLevel, escale, dmax, rmax, Hmin, resolution)
     nx, ny = size(dz)
-    G = KajiuraTable(rmax)
+    G = _kajiuratable(rmax)
+    smax = G.smax
+    # level used for a node of depth h: largest L with 2^L * dmax <= h / resolution
+    levelfor(h) = isfinite(resolution) ? max(0, floor(Int, log2(h / (resolution * dmax)))) : 0
+    hmax = maximum(h -> h > Hmin ? h : zero(h), H; init=0.0)
+    levels = [lev0]
+    while length(levels) - 1 < levelfor(hmax) && length(levels[end].xs) >= 4 && length(levels[end].ys) >= 4
+        push!(levels, _coarsen(levels[end]))
+    end
+    xt, yt = lev0.xs, lev0.ys
     out = Matrix{Float64}(undef, nx, ny)
     Threads.@threads for j in 1:ny
         for i in 1:nx
             h = H[i, j]
             if !(h > Hmin)
-                out[i, j] = dz[i, j]   # land / very shallow: no filtering
+                out[i, j] = lev0.D[i, j]   # land / very shallow: no filtering
                 continue
             end
-            R = rmax * h
-            wi = min(nx, ceil(Int, R / di))
-            wj = min(ny, ceil(Int, R / dj))
+            L = min(levelfor(h), length(levels) - 1)
+            src = levels[L+1]
+            snx, sny = size(src.D)
+            I0 = ((i - 1) >> L) + 1    # source node containing the target
+            J0 = ((j - 1) >> L) + 1
+            invh2 = 1 / (h * h)
+            R2 = smax * h * h          # (rmax*h)^2
+            # +1: on coarse levels the target is not at the node centroid
+            wj = min(sny, ceil(Int, sqrt(R2) / src.dys) + 1)
+            xi = xt[i]
+            yi = yt[j]
             num = 0.0
             den = 0.0
-            for l in max(1, j - wj):min(ny, j + wj), k in max(1, i - wi):min(nx, i + wi)
-                oe, on = offset(i, j, k, l)
-                r = hypot(oe, on) / h
-                r <= rmax || continue
-                w = G(r) * area[k, l]
-                num += w * dz[k, l]
-                den += w
+            for l in max(1, J0 - wj):min(sny, J0 + wj)
+                oy = src.ys[l] - yi
+                oy2 = oy * oy
+                oy2 <= R2 || continue
+                c = escale(yi, src.ys[l])
+                # half-width of the circle on this row, in columns
+                wi = min(snx, ceil(Int, sqrt(R2 - oy2) / (c * src.dxs)) + 1)
+                rnum = 0.0
+                rden = 0.0
+                @inbounds @simd for k in max(1, I0 - wi):min(snx, I0 + wi)
+                    oe = c * (src.xs[k] - xi)
+                    w = G((oe * oe + oy2) * invh2) * src.ax[k]
+                    rnum += w * src.D[k, l]
+                    rden += w
+                end
+                num += src.ay[l] * rnum
+                den += src.ay[l] * rden
             end
             out[i, j] = num / den
         end
@@ -115,7 +208,7 @@ function _kajiura(dz, H, offset, area, di, dj, rmax, Hmin)
 end
 
 """
-    kajiurafilter(x, y, dz, H; rmax=6.0, Hmin=0.0)
+    kajiurafilter(x, y, dz, H; rmax=6.0, Hmin=0.0, resolution=8)
 
 Smooth the co-seismic seafloor deformation `dz` with the Kajiura (1963) filter,
 for a grid in projected coordinates (`x`, `y` in metres, e.g. Easting and Northing).
@@ -132,40 +225,46 @@ neighbours, which also handles the domain edges.
 - `H`: water depth (positive in the ocean), same size as `dz` [m]
 - Nodes with `H <= Hmin` (land) are returned unchanged.
 
-The cost scales with `(rmax * H / dx)^2` per node, so very fine grids in deep
-water are slow. Julia threads (`julia -t auto`) are used when available.
+Speed: where the grid spacing is finer than `H/resolution`, source nodes are
+merged into blocks about `H/resolution` wide (area-weighted mean deformation at
+the block centroid). This keeps the cost per node at roughly
+`π (rmax*resolution)^2` kernel evaluations however fine the grid. The error this
+introduces is typically below 1e-3 of the peak deformation for the default
+`resolution = 8`. Grids that are already coarser than `H/resolution` are
+filtered exactly; `resolution = Inf` always uses the full grid. Julia threads
+(`julia -t auto`) are used when available.
 
 Returns a new array the size of `dz`.
 """
-function kajiurafilter(x::AbstractVector, y::AbstractVector, dz::AbstractMatrix, H::AbstractMatrix; rmax::Real=6.0, Hmin::Real=0.0)
-    _checkfilterinput(x, y, dz, H, rmax)
-    ax = _cellwidths(x)
-    ay = _cellwidths(y)
-    area = ax * ay'
-    di = minimum(abs, diff(x))
-    dyv = minimum(abs, diff(y))
-    offset(i, j, k, l) = (x[k] - x[i], y[l] - y[j])
-    return _kajiura(dz, H, offset, area, di, dyv, float(rmax), float(Hmin))
+function kajiurafilter(x::AbstractVector, y::AbstractVector, dz::AbstractMatrix, H::AbstractMatrix;
+                       rmax::Real=6.0, Hmin::Real=0.0, resolution::Real=8)
+    _checkfilterinput(x, y, dz, H, rmax, resolution)
+    xs = Vector{Float64}(x)
+    ys = Vector{Float64}(y)
+    lev0 = _SourceLevel(xs, ys, _cellwidths(xs), _cellwidths(ys), Matrix{Float64}(dz))
+    dmax = max(maximum(abs, diff(xs)), maximum(abs, diff(ys)))
+    return _kajiura(dz, H, lev0, (yt, ys) -> 1.0, dmax, float(rmax), float(Hmin), float(resolution))
 end
 
 """
-    kajiurafilterGeo(lon, lat, dz, H; rmax=6.0, Hmin=0.0)
+    kajiurafilterGeo(lon, lat, dz, H; rmax=6.0, Hmin=0.0, resolution=8)
 
 Same as [`kajiurafilter`](@ref) for a geographic grid (`lon`, `lat` in decimal
 degrees). Distances are computed in metres using a local flat-earth
 approximation around each node, which is accurate at the scale of the kernel
 (a few water depths).
 """
-function kajiurafilterGeo(lon::AbstractVector, lat::AbstractVector, dz::AbstractMatrix, H::AbstractMatrix; rmax::Real=6.0, Hmin::Real=0.0)
-    _checkfilterinput(lon, lat, dz, H, rmax)
+function kajiurafilterGeo(lon::AbstractVector, lat::AbstractVector, dz::AbstractMatrix, H::AbstractMatrix;
+                          rmax::Real=6.0, Hmin::Real=0.0, resolution::Real=8)
+    _checkfilterinput(lon, lat, dz, H, rmax, resolution)
     earthradius = 6356750.52   # same as sphericDist
     m = earthradius * pi / 180 # metres per degree of latitude
-    ax = _cellwidths(lon)
-    ay = _cellwidths(lat)
-    area = [ax[k] * ay[l] * cosd(lat[l]) for k in eachindex(lon), l in eachindex(lat)]
-    dlon = minimum(abs, diff(lon))
-    dlat = minimum(abs, diff(lat))
-    di = m * dlon * cosd(min(89.0, maximum(abs, lat)))  # conservative (smallest) E-W spacing
-    offset(i, j, k, l) = (m * cosd(0.5 * (lat[j] + lat[l])) * (lon[k] - lon[i]), m * (lat[l] - lat[j]))
-    return _kajiura(dz, H, offset, area, di, m * dlat, float(rmax), float(Hmin))
+    xs = Vector{Float64}(lon)
+    la = Vector{Float64}(lat)
+    ys = m .* la
+    ay = _cellwidths(la) .* cosd.(la)        # cell area shrinks with cos(latitude)
+    lev0 = _SourceLevel(xs, ys, _cellwidths(xs), ay, Matrix{Float64}(dz))
+    dmax = m * max(maximum(abs, diff(xs)), maximum(abs, diff(la)))   # cos(lat) <= 1: upper bound
+    escale(yt, ys) = m * cosd(0.5 * (yt + ys) / m)
+    return _kajiura(dz, H, lev0, escale, dmax, float(rmax), float(Hmin), float(resolution))
 end

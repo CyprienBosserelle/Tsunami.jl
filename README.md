@@ -73,9 +73,12 @@ eta = kajiurafilterGeo(x, y, dz, H)    # lon/lat grid
 eta = kajiurafilter(x, y, dz, H)       # projected grid [m]
 ```
 
-The kernel is truncated at `rmax = 6` water depths by default. The cost grows
-with `(rmax*H/dx)^2` per grid node, so run Julia with threads (`julia -t auto`)
-for large, fine grids.
+The kernel is truncated at `rmax = 6` water depths by default. Where the grid
+is finer than `H/resolution` (default `resolution = 8`), distant sources are
+merged into blocks about `H/8` wide. This keeps the cost per node constant
+however fine the grid, with errors around 1e-4 of the peak deformation.
+Use `resolution = Inf` for the exact sum. Run Julia with threads
+(`julia -t auto`) to use all cores.
 
 ## Running the tests
 

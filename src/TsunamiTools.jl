@@ -269,14 +269,14 @@ Fault parameter structure to simplify tsunami generation from earthquake
 
     """
     Generate tsunami initial wave for a Geographical domain (i.e. lat and lon coordinates)
-        usage: dz=InitTsunamiGeo(xx,yy,H,fault; kajiura=false, rmax=6.0)
+        usage: dz=InitTsunamiGeo(xx,yy,H,fault; kajiura=false, rmax=6.0, resolution=8)
         where xx and yy can be vector or a range
         H is an array of water depth [m]
         kajiura=true smooths the result with the Kajiura (1963) filter (see `kajiurafilterGeo`)
         see tsunamidemo()
 
     """
-    function InitTsunamiGeo(xx,yy,H,fault::faultparam; kajiura::Bool=false, rmax::Real=6.0)
+    function InitTsunamiGeo(xx,yy,H,fault::faultparam; kajiura::Bool=false, rmax::Real=6.0, resolution::Real=8)
 
         # Create the array of easting and northing where deformation will be calculated
         E,N=emptygrid(xx,yy)
@@ -296,7 +296,7 @@ Fault parameter structure to simplify tsunami generation from earthquake
         dz = uZ .+ uX .* dHdx .+ uY .* dHdy
 
         if kajiura
-            dz = kajiurafilterGeo(xx,yy,dz,H; rmax=rmax)
+            dz = kajiurafilterGeo(xx,yy,dz,H; rmax=rmax, resolution=resolution)
         end
 
         return dz
@@ -306,14 +306,14 @@ Fault parameter structure to simplify tsunami generation from earthquake
 
     """
     Generate tsunami initial wave for a projected domain (i.e. Easting and Northing coordinates)
-        usage: dz=InitTsunami(xx,yy,H,fault; kajiura=false, rmax=6.0)
+        usage: dz=InitTsunami(xx,yy,H,fault; kajiura=false, rmax=6.0, resolution=8)
         where xx and yy can be vector or a range
         H is an array of water depth [m]
         kajiura=true smooths the result with the Kajiura (1963) filter (see `kajiurafilter`)
         see tsunamidemo()
 
     """
-        function InitTsunami(xx,yy,H,fault::faultparam; kajiura::Bool=false, rmax::Real=6.0)
+        function InitTsunami(xx,yy,H,fault::faultparam; kajiura::Bool=false, rmax::Real=6.0, resolution::Real=8)
 
             # Create the array of easting and northing where deformation will be calculated
             E,N=emptygrid(xx,yy)
@@ -334,7 +334,7 @@ Fault parameter structure to simplify tsunami generation from earthquake
             dz = uZ .+ uX .* dHdx .+ uY .* dHdy
 
             if kajiura
-                dz = kajiurafilter(xx,yy,dz,H; rmax=rmax)
+                dz = kajiurafilter(xx,yy,dz,H; rmax=rmax, resolution=resolution)
             end
 
             return dz
